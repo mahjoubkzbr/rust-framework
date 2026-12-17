@@ -48,6 +48,7 @@ mod rules;
 mod text;
 #[doc(hidden)]
 pub mod typed;
+mod validate_only;
 use messages::Presentation;
 pub use messages::{Message, MessageInternals};
 /// The [regex](https://docs.rs/regex) crate that [`Rule::regex`] uses. Use it to compile a pattern
@@ -56,6 +57,7 @@ pub use regex;
 #[doc(hidden)]
 pub use rules::{DatabaseRule, RuleInternals};
 pub use rules::{IntoRuleChoice, Rule, RuleValue};
+use validate_only::ValidateOnly;
 
 mod rule_error;
 pub use rule_error::RuleError;
@@ -2611,76 +2613,6 @@ fn descend_with_confirmation<'a>(
     None
 }
 
-/// Zero-allocation matcher for `Precognition-Validate-Only` headers.
-///
-/// Matches comma-separated dotted field patterns where `*` matches one or more
-/// non-`.` characters within a segment, matching the same inputs as the former
-/// regex without compiling an NFA/DFA from untrusted header text.
-pub(crate) struct ValidateOnly(String);
-
-impl ValidateOnly {
-    pub(crate) fn new(value: &str) -> Self {
-        Self(value.to_owned())
-    }
-
-    pub(crate) fn matches(&self, path: &str) -> bool {
-        self.0.split(',').any(|pattern| matches_dotted_pattern(pattern, path))
-    }
-}
-
-fn matches_dotted_pattern(pattern: &str, path: &str) -> bool {
-    let mut pat_segments = pattern.split('.');
-    let mut path_segments = path.split('.');
-    loop {
-        match (pat_segments.next(), path_segments.next()) {
-            (Some(pat), Some(seg)) => {
-                if !matches_segment(pat, seg) {
-                    return false;
-                }
-            }
-            (None, None) => return true,
-            _ => return false,
-        }
-    }
-}
-
-fn matches_segment(pattern: &str, segment: &str) -> bool {
-    if pattern == "*" {
-        return !segment.is_empty();
-    }
-    if !pattern.contains('*') {
-        return pattern == segment;
-    }
-    let (p, s) = (pattern.as_bytes(), segment.as_bytes());
-    let (mut pi, mut si) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while si < s.len() || pi < p.len() {
-        if pi < p.len() && p[pi] == b'*' {
-            if si >= s.len() {
-                return false;
-            }
-            let ch_len = segment[si..].chars().next().map_or(1, char::len_utf8);
-            si += ch_len;
-            pi += 1;
-            star = Some((pi, si));
-        } else if pi < p.len() && si < s.len() && p[pi] == s[si] {
-            pi += 1;
-            si += 1;
-        } else if let Some((star_pi, star_si)) = star
-            && star_si < s.len()
-        {
-            let ch_len = segment[star_si..].chars().next().map_or(1, char::len_utf8);
-            let next_si = star_si + ch_len;
-            pi = star_pi;
-            si = next_si;
-            star = Some((star_pi, next_si));
-        } else {
-            return false;
-        }
-    }
-    true
-}
-
 #[derive(Default)]
 pub(crate) struct Validation {
     pub(crate) errors: InvalidInput,
@@ -2754,6 +2686,11 @@ impl Validation {
 
     fn includes(&self, path: &str) -> bool {
         self.only.as_ref().is_none_or(|only| only.matches(path))
+    }
+
+    /// Whether a Precognition request selects a field below `path`, so its children are walked.
+    fn selects_under(&self, path: &str) -> bool {
+        self.only.as_ref().is_none_or(|only| only.selects_under(path))
     }
 
     fn remember_submitted_path(&mut self, declared_path: &str, submitted: &str) {
@@ -2964,8 +2901,9 @@ async fn validate_matching_rules(
     filter: fn(&Rule) -> bool,
 ) -> crate::Result<bool> {
     if !validation.includes(field.name) {
-        // An unselected parent can still have selected children.
-        return Ok(true);
+        // An unselected parent can still have selected children. When it has none, nothing below
+        // it can report an error, so its children aren't walked.
+        return Ok(validation.selects_under(field.name));
     }
     let bail = rules.iter().any(Rule::is_bail);
     for rule in rules {
@@ -3149,30 +3087,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn validate_only_matches_comma_and_segment_wildcards_without_regex() {
-        let only = ValidateOnly::new("email,items.*.name,a*b,*.end,tags.**");
-        assert!(only.matches("email"));
-        assert!(!only.matches("email.extra"));
-        assert!(only.matches("items.0.name"));
-        assert!(only.matches("items.foo.name"));
-        assert!(!only.matches("items..name"));
-        assert!(!only.matches("items.0.1.name"));
-        assert!(only.matches("axb"));
-        assert!(only.matches("aééb"));
-        assert!(!only.matches("ab"));
-        assert!(only.matches("first.end"));
-        assert!(!only.matches(".end"));
-        assert!(only.matches("tags.ab"));
-        assert!(!only.matches("tags.a"));
-
-        // Thousands of wildcards must match cleanly without compiling a regex NFA/DFA.
-        let huge = (0..4_000).map(|i| format!("*.f{i}.*")).collect::<Vec<_>>().join(",");
-        let only = ValidateOnly::new(&huge);
-        assert!(only.matches("a.f3999.b"));
-        assert!(!only.matches("a.f4000.b"));
-    }
 
     #[tokio::test]
     async fn valid_large_list_with_item_labels_stores_no_presentations() {

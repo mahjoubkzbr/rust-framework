@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use laravel::Application;
 use laravel::config::{Env, session::Driver};
@@ -281,4 +282,100 @@ async fn precognition_handles_large_wildcard_validate_only_headers() {
         .await
         .assert_status(422)
         .assert_invalid(&["email"]);
+}
+
+#[tokio::test]
+async fn precognition_checks_each_field_in_time_that_doesnt_grow_with_the_header() {
+    #[derive(Deserialize, Validate)]
+    #[validate(anyone)]
+    struct TagList {
+        #[validate(each(max_length(50)))]
+        tags: Vec<String>,
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route
+                    .post("/tags", |_: Valid<TagList>| async { "saved" })
+                    .precognitive();
+            });
+        })
+        .create();
+    let body = json!({ "tags": vec!["x"; 20_000] });
+    // The field the items match comes last, after 4,000 that they don't.
+    let many = (0..4_000)
+        .map(|i| format!("field_{i}"))
+        .chain(std::iter::once("tags.*".to_owned()))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let mut took = Vec::new();
+    for header in ["tags.*", many.as_str()] {
+        let start = Instant::now();
+        app.post("/api/tags")
+            .precognitive()
+            .header("precognition-validate-only", header)
+            .json(&body)
+            .await
+            .assert_successful_precognition();
+        took.push(start.elapsed());
+    }
+
+    // Each of the 20,000 items used to be checked against every field the header lists in turn.
+    let (one, all) = (took[0], took[1]);
+    assert!(
+        all < one * 10 + Duration::from_secs(1),
+        "checking 20,000 items against 4,001 fields took {all:?}, against one {one:?}"
+    );
+}
+
+#[tokio::test]
+async fn precognition_refuses_a_validate_only_header_too_large_to_index() {
+    #[derive(Deserialize, Validate)]
+    #[validate(anyone)]
+    struct Item {
+        #[validate(required)]
+        name: String,
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.post("/items", |_: Valid<Item>| async { "saved" }).precognitive();
+            });
+        })
+        .create();
+
+    let longest = format!("name,{}", "a".repeat(64 * 1024 - 5));
+    let mixed = std::iter::once("name".to_owned())
+        .chain((0..32).map(|i| format!("n{i}*e")))
+        .collect::<Vec<_>>()
+        .join(",");
+    // With the root and `name`, the header names 4,096 paths, counting the parents of each.
+    let deepest = format!("name,{}", vec!["a"; 4_094].join("."));
+    for header in [longest.as_str(), mixed.as_str(), deepest.as_str()] {
+        app.post("/api/items")
+            .precognitive()
+            .header("precognition-validate-only", header)
+            .json(json!({ "name": "" }))
+            .await
+            .assert_status(422)
+            .assert_invalid(&["name"]);
+    }
+
+    let too_long = format!("{longest}b");
+    let too_mixed = format!("{mixed},n32*e");
+    let too_deep = format!("{deepest}.a");
+    let dots = ".".repeat(64 * 1024);
+    for header in [too_long, too_mixed, too_deep, dots] {
+        app.post("/api/items")
+            .precognitive()
+            .header("precognition-validate-only", &header)
+            .json(json!({ "name": "" }))
+            .await
+            .assert_status(400);
+    }
 }

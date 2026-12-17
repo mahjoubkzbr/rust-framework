@@ -8,6 +8,10 @@ Before reusing a database connection, Laravel now pings it if it has been idle f
 
 Laravel now retries reads and writes once on a new connection if the database connection drops. Remove calls to `retry_on_lost_connection()`. Laravel skips the retry for cursors and queries inside transactions. If the database committed a write before the connection dropped, the retry can apply it twice.
 
+### Fixed
+
+* A `Precognition-Validate-Only` header no longer slows validation down the more fields it lists. Laravel reads the header once per request, checks each field in time that doesn't depend on the header's length, and skips the parts of the input where the header selects no field. Laravel responds with a `400` to a header longer than 64 KB, that names more than 4,096 fields counting the parents of each, or with more than 32 segments that mix `*` with other text, so the parsed header stays under half a megabyte.
+
 ## [v0.4.0](https://github.com/laravel/rust-framework/compare/v0.3.0...v0.4.0) - 2026-12-16
 
 ### Unique jobs

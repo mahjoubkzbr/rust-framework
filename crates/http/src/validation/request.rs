@@ -111,8 +111,9 @@ impl Request {
             .map(|header| {
                 header
                     .to_str()
-                    .map(super::ValidateOnly::new)
-                    .map_err(|_| crate::abort_with(400, "Invalid Precognition-Validate-Only header."))
+                    .ok()
+                    .and_then(super::ValidateOnly::parse)
+                    .ok_or_else(|| crate::abort_with(400, "Invalid Precognition-Validate-Only header."))
             })
             .transpose()?;
         let input = self.input_tree();
