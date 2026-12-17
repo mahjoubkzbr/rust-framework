@@ -2903,7 +2903,26 @@ async fn validate_matching_rules(
     if !validation.includes(field.name) {
         // An unselected parent can still have selected children. When it has none, nothing below
         // it can report an error, so its children aren't walked.
-        return Ok(validation.selects_under(field.name));
+        if !validation.selects_under(field.name) {
+            return Ok(false);
+        }
+        // An unselected field runs none of its rules, as in Laravel, so a request for
+        // `options.0.label` checks the label even while `options` has too few items. A list's
+        // `bail` and `max_items` still bound the work below it: when the list has too many items,
+        // none of them is checked, as in a full submission, whichever of them the request selects.
+        // The list's error is reported in their place, so the request can't pass items it never
+        // checked.
+        if rules.iter().any(Rule::is_bail) {
+            let messages = item_limit_failures(rules, nullable, field, filter).await?;
+            if !messages.is_empty() {
+                for message in messages {
+                    add_error(&mut validation.errors, field.name, message);
+                }
+                validation.stopped.push(field.name.to_owned());
+                return Ok(false);
+            }
+        }
+        return Ok(true);
     }
     let bail = rules.iter().any(Rule::is_bail);
     for rule in rules {
@@ -2933,6 +2952,25 @@ async fn validate_matching_rules(
         }
     }
     Ok(true)
+}
+
+/// The errors of the first of `field`'s `max_items` rules that it has too many items for, or none.
+async fn item_limit_failures(
+    rules: &[Rule],
+    nullable: bool,
+    field: &Field<'_>,
+    filter: fn(&Rule) -> bool,
+) -> crate::Result<Vec<String>> {
+    if skips_ordinary_rules(field, nullable) {
+        return Ok(Vec::new());
+    }
+    for rule in rules.iter().filter(|rule| filter(rule) && rule.item_limit().is_some()) {
+        let messages = rule.failures(field).await?;
+        if !messages.is_empty() {
+            return Ok(messages);
+        }
+    }
+    Ok(Vec::new())
 }
 
 fn skips_ordinary_rules(field: &Field<'_>, nullable: bool) -> bool {

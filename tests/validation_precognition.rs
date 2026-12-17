@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -6,12 +7,12 @@ use laravel::Application;
 use laravel::config::{Env, session::Driver};
 use laravel::crypt::{Cipher, Encrypter};
 use laravel::http::{Json, Request};
-use laravel::testing::MakesHttpRequests;
+use laravel::testing::{MakesHttpRequests, TestResponse};
 use laravel::validation::{
     Field, Rule, RuleError, Rules, Valid, ValidRequest, Validate, ValidatesRequest, ValidationRule,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[derive(Deserialize, Validate)]
 struct Registration {
@@ -377,5 +378,298 @@ async fn precognition_refuses_a_validate_only_header_too_large_to_index() {
             .json(json!({ "name": "" }))
             .await
             .assert_status(400);
+    }
+}
+
+#[tokio::test]
+async fn precognition_keeps_a_lists_bail_for_the_items_it_selects() {
+    static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Stands in for a rule that queries the database for each value.
+    struct Lookup;
+
+    impl ValidationRule for Lookup {
+        async fn validate(&self, _field: &Field<'_>) -> Result<(), RuleError> {
+            LOOKUPS.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    #[derive(Deserialize, Validate)]
+    #[validate(anyone)]
+    struct Invites {
+        #[validate(bail, max_items(10), each(Lookup))]
+        emails: Vec<String>,
+    }
+
+    #[derive(Deserialize, Validate)]
+    struct Invitee {
+        #[validate(Lookup)]
+        email: String,
+    }
+
+    #[derive(Deserialize, Validate)]
+    #[validate(anyone)]
+    struct Invitees {
+        #[validate(bail, max_items(10))]
+        invitees: Vec<Invitee>,
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route
+                    .post("/invites", |_: Valid<Invites>| async { "saved" })
+                    .precognitive();
+                route
+                    .post("/invitees", |_: Valid<Invitees>| async { "saved" })
+                    .precognitive();
+            });
+        })
+        .create();
+    let emails: Vec<String> = (0..5_000).map(|i| format!("user{i}@example.com")).collect();
+    let invitees: Vec<Value> = emails.iter().map(|email| json!({ "email": email })).collect();
+
+    for (uri, list, input, items) in [
+        ("/api/invites", "emails", json!({ "emails": emails }), "emails.*"),
+        (
+            "/api/invitees",
+            "invitees",
+            json!({ "invitees": invitees }),
+            "invitees.*.email",
+        ),
+    ] {
+        app.post(uri)
+            .header("accept", "application/json")
+            .json(&input)
+            .await
+            .assert_status(422)
+            .assert_invalid(&[list]);
+        assert_eq!(LOOKUPS.swap(0, Ordering::Relaxed), 0, "a full submission of {uri}");
+
+        // As in the full submission, no item is checked, and the list's error takes their place.
+        let response = app
+            .post(uri)
+            .precognitive()
+            .header("precognition-validate-only", items)
+            .json(&input)
+            .await;
+        assert_eq!(
+            reported(&response).into_keys().collect::<Vec<_>>(),
+            [list],
+            "{items} on {uri}"
+        );
+        assert_eq!(LOOKUPS.swap(0, Ordering::Relaxed), 0, "{items} on {uri}");
+    }
+
+    // A full submission reports nothing for an item of a list it stopped at, even one it couldn't
+    // read, and neither does Precognition, which reports only the list.
+    let mut unreadable: Vec<Value> = emails.iter().map(|email| json!(email)).collect();
+    unreadable[4] = json!(5);
+    let full = app
+        .post("/api/invites")
+        .header("accept", "application/json")
+        .json(json!({ "emails": unreadable }))
+        .await;
+    assert_eq!(reported(&full).into_keys().collect::<Vec<_>>(), ["emails"]);
+    let precognition = app
+        .post("/api/invites")
+        .precognitive()
+        .header("precognition-validate-only", "emails.*")
+        .json(json!({ "emails": unreadable }))
+        .await;
+    assert_eq!(reported(&precognition), reported(&full));
+
+    app.post("/api/invites")
+        .precognitive()
+        .header("precognition-validate-only", "emails.*")
+        .json(json!({ "emails": ["a@example.com", "b@example.com", "c@example.com"] }))
+        .await
+        .assert_successful_precognition();
+    assert_eq!(
+        LOOKUPS.load(Ordering::Relaxed),
+        3,
+        "a list within its limit checks every item"
+    );
+}
+
+#[tokio::test]
+async fn precognition_checks_selected_items_whatever_their_lists_other_rules_say() {
+    #[derive(Deserialize, Validate)]
+    #[validate(anyone)]
+    struct Poll {
+        #[validate(bail, min_items(2))]
+        options: Vec<PollOption>,
+        #[validate(bail, min_items(2), each(min_length(3)))]
+        tags: Vec<String>,
+        #[validate(max_items(1), each(min_length(3)))]
+        notes: Vec<String>,
+    }
+
+    #[derive(Deserialize, Validate)]
+    struct PollOption {
+        #[validate(min_length(3))]
+        label: String,
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.post("/polls", |_: Valid<Poll>| async { "saved" }).precognitive();
+            });
+        })
+        .create();
+    let input = json!({ "options": [{ "label": "a" }], "tags": ["a"], "notes": ["a", "b"] });
+
+    // Under `bail`, a list's failure stops a full submission before its items.
+    let full = app
+        .post("/api/polls")
+        .header("accept", "application/json")
+        .json(&input)
+        .await;
+    assert_eq!(
+        reported(&full).into_keys().collect::<Vec<_>>(),
+        ["notes", "notes.0", "notes.1", "options", "tags"]
+    );
+
+    // Precognition runs only the rules of the fields it selects, so it reports an item's errors while
+    // the user is still adding items. Only a list over its `max_items` with `bail` stops it.
+    for (fields, expected) in [
+        ("options.0.label", &["options.0.label"][..]),
+        ("options.*.label,tags.*", &["options.0.label", "tags.0"]),
+        ("notes.*", &["notes.0", "notes.1"]),
+    ] {
+        let response = app
+            .post("/api/polls")
+            .precognitive()
+            .header("precognition-validate-only", fields)
+            .json(&input)
+            .await;
+        assert_eq!(
+            reported(&response).into_keys().collect::<Vec<_>>(),
+            expected,
+            "{fields}"
+        );
+    }
+}
+
+/// The errors a response reports, by field, or none when it isn't a `422`.
+fn reported(response: &TestResponse) -> BTreeMap<String, Value> {
+    if response.status() != 422 {
+        return BTreeMap::new();
+    }
+    let errors = response.json()["errors"].as_object().cloned().unwrap_or_default();
+    errors.into_iter().collect()
+}
+
+#[tokio::test]
+async fn precognition_reports_what_a_full_submission_reports_below_list_limits() {
+    // The lists here have no rules but `bail` and `max_items`, which Precognition applies as a full
+    // submission does: for the fields a request selects, it reports what the full submission does,
+    // and where the full submission stops at a list above them, the list's error.
+    #[derive(Deserialize, Validate)]
+    #[validate(anyone)]
+    struct Order {
+        #[validate(required)]
+        name: String,
+        #[validate(bail, max_items(2), each(min_length(3)))]
+        tags: Vec<String>,
+        #[validate(max_items(2), each(min_length(3)))]
+        notes: Vec<String>,
+        #[validate(bail, max_items(2))]
+        lines: Vec<Line>,
+    }
+
+    #[derive(Deserialize, Validate)]
+    struct Line {
+        #[validate(min_length(3))]
+        sku: String,
+        #[validate(bail, max_items(1), each(min_length(2)))]
+        codes: Vec<String>,
+    }
+
+    /// Whether the comma-separated `fields` select `path`, or with `below`, a field below it, where
+    /// `*` stands for one whole segment.
+    fn selects(fields: &str, path: &str, below: bool) -> bool {
+        fields.split(',').any(|field| {
+            let (mut field, mut path) = (field.split('.'), path.split('.'));
+            loop {
+                match (field.next(), path.next()) {
+                    (None, None) => return !below,
+                    (Some(_), None) => return below,
+                    (Some("*"), Some(segment)) if !segment.is_empty() => {}
+                    (Some(expected), Some(segment)) if expected == segment => {}
+                    _ => return false,
+                }
+            }
+        })
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route
+                    .post("/orders", |_: Valid<Order>| async { "saved" })
+                    .precognitive();
+            });
+        })
+        .create();
+
+    let line = |sku: &str, codes: &[&str]| json!({ "sku": sku, "codes": codes });
+    let orders = [
+        json!({ "name": "Order", "tags": ["abc"], "notes": ["abc"], "lines": [line("abc", &["ab"])] }),
+        json!({
+            "name": "Order",
+            "tags": ["a", "b", "c"],
+            "notes": ["a", "b", "c"],
+            "lines": [line("a", &["a", "b"]), line("a", &["a", "b"]), line("a", &["a", "b"])],
+        }),
+        json!({
+            "name": "",
+            "tags": ["a"],
+            "notes": ["a"],
+            "lines": [line("a", &["a", "b"]), line("abcd", &["a"])],
+        }),
+    ];
+    let selections = [
+        "name",
+        "tags",
+        "tags.*",
+        "tags.0",
+        "notes.*",
+        "lines",
+        "lines.*",
+        "lines.*.sku",
+        "lines.0.codes.*",
+        "lines.*.codes",
+        "lines.*.codes.*",
+        "name,tags.*,notes.*,lines.*.sku",
+        "unknown",
+    ];
+    let cases = orders.iter().flat_map(|order| {
+        selections
+            .iter()
+            .map(move |&fields| ("/api/orders", order.clone(), fields))
+    });
+
+    // The lists declared with `bail`, which a full submission stops at when they have too many items.
+    let stops_at = |path: &str| path == "tags" || path == "lines" || selects("lines.*.codes", path, false);
+
+    for (uri, input, fields) in cases {
+        let full = app.post(uri).header("accept", "application/json").json(&input).await;
+        let expected: BTreeMap<_, _> = reported(&full)
+            .into_iter()
+            .filter(|(path, _)| selects(fields, path, false) || (stops_at(path) && selects(fields, path, true)))
+            .collect();
+        let precognition = app
+            .post(uri)
+            .precognitive()
+            .header("precognition-validate-only", fields)
+            .json(&input)
+            .await;
+        assert_eq!(reported(&precognition), expected, "{fields} on {uri} with {input}");
     }
 }

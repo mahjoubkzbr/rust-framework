@@ -691,6 +691,8 @@ When `form.validate("title")` runs, Inertia sends the form's current values to `
 
 The header may list several fields separated by commas, and a `*` stands for any characters within one segment of a field's name, so `items.*.price` checks the price of every item. Laravel responds with `400 Bad Request` to a header longer than 64 KB, to one that names more than 4,096 fields counting the parents of each, as `items.*.price` names `items`, `items.*` and `items.*.price`, or to one with more than 32 segments that mix `*` with other text, such as `item*`.
 
+Laravel runs only the rules of the fields you ask about, so asking for `options.0.label` checks the label even while `options` has too few items. A list's `bail` and `max_items` still limit how many of its items a live check looks at: when a list declared with `bail, max_items(10)` has more items than that, Laravel checks none of them, whichever items the header asks for, as it does when the user submits the form. It reports the list's error instead, so the check never passes items it didn't look at.
+
 When the user eventually submits the form, Laravel validates every field as usual. Make sure the route uses `POST`, `PUT`, or `PATCH`, since `GET` and `DELETE` requests put their data in the query string rather than the request body.
 
 Keep in mind that Laravel still runs your [`rules` function](#adding-rules-from-the-request) during a live check, even when the user has only filled in one field so far. If another field in your input struct is still blank or hasn't finished being typed, `self` may hold a default value for it while your `rules` method runs, such as `0` for an empty integer input.
